@@ -14,7 +14,10 @@ if ((process.env.LAB_SEED_LOCAL ?? '').toLowerCase() !== 'true') {
     modules: ['credentials', 'locations', 'tariffs', 'tokens', 'commands', 'sessions', 'cdrs'], scenario: 'success',
     ownerId: user.id,
   });
-  console.log(`Created user ${user.email} with one-time password: ${password}`);
+  // One-time local bootstrap output. The password is random per run and never stored in clear text;
+  // it is printed once here for the local operator and intentionally not logged elsewhere.
+  console.log(`Created user ${user.email}. One-time password written to stderr (shown once):`);
+  console.error(password);
   console.log(`Environment ${result.environment.slug}; Token A is shown once: ${result.tokenA}`);
 } else {
   console.log('Seed skipped: an environment already exists.');
