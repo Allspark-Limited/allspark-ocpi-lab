@@ -14,6 +14,8 @@ test('password hashing uses salted scrypt and verifies in constant time', async 
   assert.equal(verifyPasswordForTest('correct horse battery staple', hash), true);
   assert.equal(verifyPasswordForTest('wrong password', hash), false);
   assert.equal(verifyPasswordForTest('anything', 'not-a-valid-hash'), false);
+  // Legacy hashes disabled by the password-hash-format migration must never match (and must not throw).
+  assert.equal(verifyPasswordForTest('anything', 'scrypt$disabled$0$0$0$disabled'), false);
 });
 
 test('session token extraction parses Bearer headers', async () => {

@@ -74,6 +74,8 @@ function verifyPassword(password: string, stored: string): boolean {
   const parts = stored.split('$');
   if (parts.length !== 6 || parts[0] !== 'scrypt') return false;
   const [, n, r, p, saltB64, hashB64] = parts;
+  // Legacy hashes disabled by the password-hash-format migration never match.
+  if (n === 'disabled' || saltB64 === 'disabled' || hashB64 === 'disabled') return false;
   const salt = Buffer.from(saltB64, 'base64');
   const expected = Buffer.from(hashB64, 'base64');
   const actual = scryptSync(password, salt, expected.length, {

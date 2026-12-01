@@ -21,9 +21,10 @@ export default function LoginPage() {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ email, password }),
     });
-    const body = await response.json();
+    let body: Record<string, unknown> = {};
+    try { body = await response.json(); } catch { /* non-JSON error body */ }
     if (!response.ok) {
-      setError(body.error ?? 'Authentication failed.');
+      setError(typeof body.error === 'string' ? body.error : 'Authentication failed.');
       setBusy(false);
       return;
     }
@@ -33,16 +34,17 @@ export default function LoginPage() {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ email, password }),
       });
-      const loginBody = await loginResponse.json();
+      let loginBody: Record<string, unknown> = {};
+      try { loginBody = await loginResponse.json(); } catch { /* non-JSON error body */ }
       if (!loginResponse.ok) {
         setError('Registered. Please log in.');
         setMode('login');
         setBusy(false);
         return;
       }
-      saveSession(loginBody.sessionToken);
+      saveSession(String(loginBody.sessionToken));
     } else {
-      saveSession(body.sessionToken);
+      saveSession(String(body.sessionToken));
     }
     router.push('/');
   }
