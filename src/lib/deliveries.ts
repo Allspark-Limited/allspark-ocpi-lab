@@ -1,6 +1,7 @@
 import { isIP } from 'node:net';
 import { lookup } from 'node:dns/promises';
 import { decrypt } from './crypto.ts';
+import { config } from './config.ts';
 import { db } from './db.ts';
 
 function privateAddress(address: string) {
@@ -13,7 +14,7 @@ function privateAddress(address: string) {
 
 export async function assertSafeDestination(raw: string) {
   const url = new URL(raw);
-  const local = process.env.LAB_ALLOW_PRIVATE_CALLBACKS === 'true'
+  const local = config().LAB_ALLOW_PRIVATE_CALLBACKS
     && ['localhost', '127.0.0.1', 'host.docker.internal'].includes(url.hostname);
   if ((!local && (url.protocol !== 'https:' || !['', '443'].includes(url.port))) || url.username || url.password) {
     throw new Error('destination_not_allowed');

@@ -7,13 +7,14 @@ function data(value: unknown): unknown {
   return value;
 }
 
-async function fetchJson(rawUrl: string, token: string) {
+async function fetchJson(rawUrl: string, token: string | null) {
   const url = await assertSafeDestination(rawUrl);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8000);
   try {
-    const response = await fetch(url, { redirect: 'error', signal: controller.signal,
-      headers: { authorization: `Token ${token}`, 'ocpi-version': '2.2.1', accept: 'application/json' } });
+    const headers: Record<string, string> = { 'ocpi-version': '2.2.1', accept: 'application/json' };
+    if (token) headers.authorization = `Token ${token}`;
+    const response = await fetch(url, { redirect: 'error', signal: controller.signal, headers });
     if (!response.ok) throw new Error(`peer_http_${response.status}`);
     const length = Number(response.headers.get('content-length') ?? 0);
     if (length > 524_288) throw new Error('peer_response_too_large');
@@ -23,8 +24,8 @@ async function fetchJson(rawUrl: string, token: string) {
   } finally { clearTimeout(timer); }
 }
 
-export async function verifyPeer(tokenB: string, versionsUrl: string) {
-  const versionsBody = data(await fetchJson(versionsUrl, tokenB));
+export async function verifyPeer(_tokenB: string, versionsUrl: string) {
+  const versionsBody = data(await fetchJson(versionsUrl, null));
   if (!Array.isArray(versionsBody)) throw new Error('peer_versions_invalid');
   const matches = versionsBody.filter(item => item && typeof item === 'object'
     && (item as Record<string, unknown>).version === '2.2.1'
@@ -32,7 +33,9 @@ export async function verifyPeer(tokenB: string, versionsUrl: string) {
   if (matches.length !== 1) throw new Error('peer_version_221_not_unique');
   const versionUrl = String((matches[0] as Record<string, unknown>).url);
   await assertSafeDestination(versionUrl);
-  const detailBody = data(await fetchJson(versionUrl, tokenB));
+  // OCPI 2.2.1: /versions and the version-details endpoint are unauthenticated discovery
+  // endpoints; the peer Token B is only required from the credentials endpoint onward.
+  const detailBody = data(await fetchJson(versionUrl, null));
   if (!detailBody || typeof detailBody !== 'object') throw new Error('peer_version_details_invalid');
   const detail = detailBody as Record<string, unknown>;
   if (detail.version !== '2.2.1' || !Array.isArray(detail.endpoints)) throw new Error('peer_version_details_invalid');
