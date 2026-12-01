@@ -3,7 +3,7 @@ import { rateLimit, rateLimitExceededResponse, rateLimitKey } from '@/lib/rate-l
 import { getSessionToken, destroySession } from '@/lib/auth';
 
 export async function POST(request: Request) {
-  const limit = rateLimit(rateLimitKey(request));
+  const limit = await rateLimit(rateLimitKey(request));
   if (!limit.allowed) return rateLimitExceededResponse(limit);
   const token = getSessionToken(request);
   if (token) await destroySession(token);

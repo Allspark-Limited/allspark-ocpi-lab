@@ -9,7 +9,7 @@ const inputSchema = z.object({
 });
 
 export async function POST(request: Request) {
-  const limit = rateLimit(rateLimitKey(request));
+  const limit = await rateLimit(rateLimitKey(request));
   if (!limit.allowed) return rateLimitExceededResponse(limit);
   const parsed = inputSchema.safeParse(await request.json().catch(() => null));
   if (!parsed.success) return NextResponse.json({ error: 'invalid_input', issues: parsed.error.issues }, { status: 400 });

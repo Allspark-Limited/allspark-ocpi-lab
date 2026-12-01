@@ -1,54 +1,49 @@
 import { config } from './config.ts';
+import { db } from './db.ts';
 
-type Window = { count: number; resetAt: number };
+export type RateLimitResult = {
+  allowed: boolean;
+  limit: number;
+  remaining: number;
+  resetAt: string;
+};
 
-const buckets = new Map<string, Window>();
-
-function nowMs() {
-  return Date.now();
-}
-
-function prune() {
-  const now = nowMs();
-  for (const [key, window] of buckets) {
-    if (window.resetAt <= now) buckets.delete(key);
-  }
-}
-
-export function rateLimit(key: string): { allowed: boolean; remaining: number; resetAt: number } {
-  prune();
-  const limit = config().LAB_MAX_REQUESTS_PER_MINUTE;
-  const window = buckets.get(key);
-  const now = nowMs();
-  if (!window || window.resetAt <= now) {
-    buckets.set(key, { count: 1, resetAt: now + 60_000 });
-    return { allowed: true, remaining: limit - 1, resetAt: now + 60_000 };
-  }
-  if (window.count >= limit) {
-    return { allowed: false, remaining: 0, resetAt: window.resetAt };
-  }
-  window.count++;
-  return { allowed: true, remaining: limit - window.count, resetAt: window.resetAt };
-}
-
+// Client identity for bucketing. Forwarded headers are only trusted when the deployment explicitly
+// sits behind a trusted proxy (LAB_TRUST_PROXY_HEADERS=true); otherwise everyone shares the
+// 'unknown' bucket keyed per-route by callers, so spoofed headers cannot bypass the limit.
 export function rateLimitKey(request: Request): string {
-  const forwarded = request.headers.get('x-forwarded-for');
-  const ip = forwarded ? forwarded.split(',')[0].trim() : 'unknown';
-  const url = new URL(request.url);
-  return `${ip}:${url.pathname}`;
+  const trusted = config().LAB_TRUST_PROXY_HEADERS;
+  if (trusted) {
+    const forwarded = request.headers.get('x-forwarded-for');
+    const first = forwarded?.split(',')[0]?.trim();
+    if (first) return `fwd:${first}`;
+    const realIp = request.headers.get('x-real-ip')?.trim();
+    if (realIp) return `fwd:${realIp}`;
+  }
+  return 'unknown';
 }
 
-export function rateLimitHeaders(result: ReturnType<typeof rateLimit>) {
-  return {
-    'X-RateLimit-Limit': String(config().LAB_MAX_REQUESTS_PER_MINUTE),
-    'X-RateLimit-Remaining': String(result.remaining),
-    'X-RateLimit-Reset': String(Math.ceil(result.resetAt / 1000)),
-  };
-}
-
-export function rateLimitExceededResponse(result: ReturnType<typeof rateLimit>) {
-  return new Response(JSON.stringify({ error: 'rate_limit_exceeded', retry_after: Math.ceil((result.resetAt - Date.now()) / 1000) }), {
+export function rateLimitExceededResponse(limit: RateLimitResult) {
+  const retryAfter = Math.max(1, Math.ceil((new Date(limit.resetAt).getTime() - Date.now()) / 1000));
+  return new Response(JSON.stringify({ error: 'rate_limit_exceeded', retryAfterSeconds: retryAfter }), {
     status: 429,
-    headers: { 'content-type': 'application/json', 'retry-after': String(Math.ceil((result.resetAt - Date.now()) / 1000)), ...rateLimitHeaders(result) },
+    headers: { 'content-type': 'application/json', 'retry-after': String(retryAfter) },
   });
+}
+
+// Durable, Postgres-backed fixed-window limiter. Counts survive restarts and are shared across all
+// app instances, unlike an in-memory Map.
+export async function rateLimit(key: string, options?: { limit?: number; windowSeconds?: number }): Promise<RateLimitResult> {
+  const limit = options?.limit ?? config().LAB_MAX_REQUESTS_PER_MINUTE;
+  const windowSeconds = options?.windowSeconds ?? 60;
+  const sql = db();
+  const rows = await sql<({ allowed: boolean; remaining: number; reset_at: Date })[]>`
+    select allowed, remaining, reset_at from lab_private.rate_limit_consume(${key}, ${limit}, ${windowSeconds})`;
+  const row = rows[0];
+  return {
+    allowed: row.allowed,
+    limit,
+    remaining: row.remaining,
+    resetAt: new Date(row.reset_at).toISOString(),
+  };
 }

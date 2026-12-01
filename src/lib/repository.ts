@@ -3,7 +3,7 @@ import { config, hashSecret } from './config.ts';
 import { db } from './db.ts';
 import { decrypt, encrypt, freshToken, tokenHint, tokenMatches } from './crypto.ts';
 import { assertSafeDestination } from './deliveries.ts';
-import type { EnvironmentView, OcpiRole, Scenario } from './ocpi.ts';
+import type { EnvironmentView, ModuleName, OcpiRole, Scenario } from './ocpi.ts';
 import { moduleDirection } from './ocpi.ts';
 
 type EnvironmentRow = {
@@ -19,7 +19,7 @@ function view(row: EnvironmentRow): EnvironmentView {
     role: row.role, modules: row.supported_modules, scenario: row.scenario, status: row.status,
     credentialGeneration: row.credential_generation,
     tokenAState: row.bootstrap_consumed_at ? 'consumed' : 'ready', tokenAHint: row.bootstrap_token_hint,
-    expiresAt: new Date(row.expires_at).toISOString(),
+    expiresAt: new Date(row.expires_at).toISOString(), ownerId: row.owner_id,
   };
 }
 
@@ -57,6 +57,20 @@ export async function getEnvironment(slug: string): Promise<EnvironmentView | nu
 export async function listEnvironments(): Promise<EnvironmentView[]> {
   const rows = await db()<EnvironmentRow[]>`select * from lab_private.environments order by created_at desc limit 100`;
   return rows.map(view);
+}
+
+export async function listEnvironmentsForOwner(ownerId: string): Promise<EnvironmentView[]> {
+  const rows = await db()<EnvironmentRow[]>`
+    select * from lab_private.environments where owner_id = ${ownerId} order by created_at desc limit 100`;
+  return rows.map(view);
+}
+
+// Returns the environment only when it belongs to the given user; otherwise null (404 to the caller,
+// so existence of other tenants' environments is not disclosed).
+export async function getOwnedEnvironment(slug: string, ownerId: string): Promise<EnvironmentView | null> {
+  const environment = await getEnvironment(slug);
+  if (!environment || environment.ownerId !== ownerId) return null;
+  return environment;
 }
 
 export async function authenticate(environment: EnvironmentView, token: string | null) {
@@ -144,6 +158,33 @@ export async function currentCredential(environment: EnvironmentView) {
   }, `${environment.id}:C`);
 }
 
+type PeerCredentialRow = {
+  token_b_ciphertext: string; token_b_iv: string; token_b_tag: string;
+  peer_endpoints: Array<{ identifier: string; role: string; url: string }> | null;
+};
+
+// Active peer-issued Token B plus the endpoint snapshot discovered during handshake.
+export async function currentPeerCredential(environment: EnvironmentView): Promise<{
+  tokenB: string; endpoints: Array<{ identifier: string; role: string; url: string }>;
+} | null> {
+  const rows = await db()<PeerCredentialRow[]>`
+    select token_b_ciphertext, token_b_iv, token_b_tag, peer_endpoints from lab_private.credentials
+    where environment_id = ${environment.id} and status = 'active'`;
+  if (!rows[0]) return null;
+  const tokenB = decrypt({
+    ciphertext: rows[0].token_b_ciphertext,
+    iv: rows[0].token_b_iv,
+    tag: rows[0].token_b_tag,
+  }, `${environment.id}:B`);
+  return { tokenB, endpoints: rows[0].peer_endpoints ?? [] };
+}
+
+export function peerEndpointFor(endpoints: Array<{ identifier: string; role: string; url: string }>,
+  identifier: string, role: string): string | null {
+  const match = endpoints.find(endpoint => endpoint.identifier === identifier && endpoint.role === role);
+  return match && typeof match.url === 'string' ? match.url : null;
+}
+
 export async function receipts(environmentId: string) {
   return db()`select id, kind, request_id, correlation_id, direction, method, path, outcome, details, created_at
     from lab_private.receipts where environment_id = ${environmentId} order by created_at desc limit 100`;
@@ -155,21 +196,22 @@ export async function cleanupExpired() {
   return result.length;
 }
 
-export async function moduleObjects(environmentId: string, moduleName: 'sessions' | 'cdrs') {
+export async function moduleObjects(environmentId: string, moduleName: ModuleName) {
   const rows = await db()<({ id: string; payload: Record<string, unknown> })[]>`
     select object_id as id, payload from lab_private.synthetic_objects
     where environment_id = ${environmentId} and module = ${moduleName} order by created_at`;
   return rows.map(row => ({ id: row.id, ...row.payload }));
 }
 
-export async function upsertModuleObject(environmentId: string, moduleName: 'sessions' | 'cdrs', objectId: string, payload: Record<string, unknown>) {
-  return db()`insert into lab_private.synthetic_objects (environment_id, module, object_id, payload)
-    values (${environmentId}, ${moduleName}, ${objectId}, ${JSON.stringify(payload)})
+export async function upsertModuleObject(environmentId: string, moduleName: ModuleName, objectId: string, payload: Record<string, unknown>) {
+  const sql = db();
+  return sql`insert into lab_private.synthetic_objects (environment_id, module, object_id, payload)
+    values (${environmentId}, ${moduleName}, ${objectId}, ${sql.json(payload)})
     on conflict (environment_id, module, object_id) do update set
       payload = excluded.payload, updated_at = now()`;
 }
 
-export async function deleteModuleObject(environmentId: string, moduleName: 'sessions' | 'cdrs', objectId: string) {
+export async function deleteModuleObject(environmentId: string, moduleName: ModuleName, objectId: string) {
   return db()`delete from lab_private.synthetic_objects
     where environment_id = ${environmentId} and module = ${moduleName} and object_id = ${objectId}`;
 }
@@ -263,7 +305,6 @@ export function trace(request: Request) {
 export async function sendCommand(input: {
   environment: EnvironmentView;
   command: 'START_SESSION' | 'STOP_SESSION';
-  peerUrl: string;
   responseUrl: string;
   authorizationReference?: string;
   requestedSessionId?: string;
@@ -274,14 +315,17 @@ export async function sendCommand(input: {
     throw new Error('role_not_authorized_for_commands');
   }
   const sql = db();
-  const tokenC = await currentCredential(input.environment);
-  if (!tokenC) throw new Error('no_active_token_c');
-  try { await assertSafeDestination(input.peerUrl); }
-  catch { throw new Error('peer_destination_not_allowed'); }
-  const destination = new URL(input.peerUrl);
-  if (destination.pathname.endsWith('/')) destination.pathname = destination.pathname.slice(0, -1);
-  const commandPath = `/2.2.1/commands/${input.command}`;
-  const fullUrl = `${destination.origin}${commandPath}`;
+  // Outbound peer calls authenticate with the peer-issued Token B (not our inbound Token C).
+  const peer = await currentPeerCredential(input.environment);
+  if (!peer) throw new Error('no_active_credentials');
+  const commandUrl = peerEndpointFor(peer.endpoints, 'commands', 'SENDER');
+  if (!commandUrl) throw new Error('peer_commands_endpoint_not_discovered');
+  let fullUrl: string;
+  try {
+    const destination = await assertSafeDestination(commandUrl);
+    const base = destination.toString().replace(/\/$/, '');
+    fullUrl = `${base}/${input.command}`;
+  } catch { throw new Error('peer_destination_not_allowed'); }
   const body: Record<string, unknown> = { response_url: input.responseUrl };
   if (typeof input.authorizationReference === 'string') body.authorization_reference = input.authorizationReference;
   if (typeof input.requestedSessionId === 'string') body.session_id = input.requestedSessionId;
@@ -291,14 +335,20 @@ export async function sendCommand(input: {
   try {
     const response = await fetch(fullUrl, {
       method: 'POST', redirect: 'error', signal: controller.signal,
-      headers: { authorization: `Token ${tokenC}`, 'content-type': 'application/json', 'ocpi-version': '2.2.1' },
+      headers: { authorization: `Token ${peer.tokenB}`, 'content-type': 'application/json', 'ocpi-version': '2.2.1' },
       body: JSON.stringify(body),
     }).finally(() => clearTimeout(timer));
-    if (!response.ok) immediateResult = 'REJECTED';
-    else {
-      const result = await response.json() as { result?: string };
-      immediateResult = (result.result === 'ACCEPTED' || result.result === 'REJECTED' || result.result === 'TIMEOUT')
-        ? result.result as 'ACCEPTED' | 'REJECTED' | 'TIMEOUT' : 'ACCEPTED';
+    if (!response.ok) {
+      immediateResult = 'REJECTED';
+    } else {
+      // OCPI envelope: { data: { result }, status_code, status_message }
+      const payload = await response.json() as {
+        data?: { result?: string } | null; status_code?: number;
+      };
+      const result = payload?.data && typeof payload.data === 'object' ? payload.data.result : undefined;
+      if (payload?.status_code !== undefined && payload.status_code !== 1000) immediateResult = 'REJECTED';
+      else if (result === 'ACCEPTED' || result === 'REJECTED' || result === 'TIMEOUT') immediateResult = result;
+      else immediateResult = 'REJECTED';
     }
   } catch {
     immediateResult = 'TIMEOUT';
@@ -352,8 +402,8 @@ export async function sendCommand(input: {
     await transaction`insert into lab_private.receipts
       (environment_id, kind, request_id, correlation_id, direction, method, path, outcome, details)
       values (${input.environment.id}, 'command', ${input.requestId}, ${input.correlationId}, 'outbound', 'POST',
-        ${commandPath}, ${immediateResult.toLowerCase()},
-        ${transaction.json({ commandId, sessionId, peerUrl: input.peerUrl, immediateResult })})`;
+        ${`/2.2.1/commands/${input.command}`}, ${immediateResult.toLowerCase()},
+        ${transaction.json({ commandId, sessionId, peerUrl: fullUrl, immediateResult })})`;
     return { commandId, sessionId, result: immediateResult };
   });
 }

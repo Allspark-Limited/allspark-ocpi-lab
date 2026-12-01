@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { rateLimit, rateLimitExceededResponse, rateLimitKey } from '@/lib/rate-limit';
-import { createEnvironment, listEnvironments } from '@/lib/repository';
+import { createEnvironment, listEnvironmentsForOwner } from '@/lib/repository';
 import { validateSession, getSessionToken } from '@/lib/auth';
 
 const inputSchema = z.object({
@@ -21,15 +21,15 @@ async function currentUser(request: Request) {
 }
 
 export async function GET(request: Request) {
-  const limit = rateLimit(rateLimitKey(request));
+  const limit = await rateLimit(rateLimitKey(request));
   if (!limit.allowed) return rateLimitExceededResponse(limit);
   const user = await currentUser(request);
   if (!user) return NextResponse.json({ error: 'unauthorized' }, { status: 401 });
-  return NextResponse.json({ environments: await listEnvironments() });
+  return NextResponse.json({ environments: await listEnvironmentsForOwner(user.id) });
 }
 
 export async function POST(request: Request) {
-  const limit = rateLimit(rateLimitKey(request));
+  const limit = await rateLimit(rateLimitKey(request));
   if (!limit.allowed) return rateLimitExceededResponse(limit);
   const user = await currentUser(request);
   if (!user) return NextResponse.json({ error: 'unauthorized' }, { status: 401 });
