@@ -14,10 +14,12 @@ if ((process.env.LAB_SEED_LOCAL ?? '').toLowerCase() !== 'true') {
     modules: ['credentials', 'locations', 'tariffs', 'tokens', 'commands', 'sessions', 'cdrs'], scenario: 'success',
     ownerId: user.id,
   });
-  // One-time local bootstrap output. The password is random per run and never stored in clear text;
-  // it is printed once here for the local operator and intentionally not logged elsewhere.
-  console.log(`Created user ${user.email}. One-time password written to stderr (shown once):`);
-  console.error(password);
+  // One-time local bootstrap output. The password is random per run and never stored in clear text.
+  // It is written to a local-only file with 0600 permissions instead of any log stream, so it is
+  // never captured by log aggregation or CI output.
+  const { writeFileSync } = await import('node:fs');
+  writeFileSync('.seed-admin-password', password, { mode: 0o600 });
+  console.log(`Created user ${user.email}; one-time password written to ./.seed-admin-password (mode 0600).`);
   console.log(`Environment ${result.environment.slug}; Token A is shown once: ${result.tokenA}`);
 } else {
   console.log('Seed skipped: an environment already exists.');

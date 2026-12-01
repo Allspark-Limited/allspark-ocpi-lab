@@ -10,3 +10,4 @@ coverage/
 output/
 *.tsbuildinfo
 supabase/.temp/
+.seed-admin-password
